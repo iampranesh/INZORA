@@ -1,0 +1,436 @@
+/*
+  TF-Luna Radar + ESP8266 Web UI (UART)
+  River level style:
+  - normal / warning / danger based on distance
+*/
+
+#include <ESP8266WiFi.h>
+#include <ESP8266WebServer.h>
+#include <WebSocketsServer.h>
+#include <SoftwareSerial.h>
+#include <Servo.h>
+
+// ---------- WIFI ----------
+const char* ssid     = "pranpro";
+const char* password = "cybozs73";
+
+// ---------- TF-LUNA UART ----------
+#define TFL_RX_PIN D7   // TF-Luna TX -> D7
+#define TFL_TX_PIN D6   // unused
+SoftwareSerial tfSerial(TFL_RX_PIN, TFL_TX_PIN);
+
+// ---------- SERVO ----------
+#define SERVO_PIN D5
+Servo radarServo;
+int angle = 0;
+int stepAngle = 3;
+bool sweepForward = true;
+
+// ---------- WEB ----------
+ESP8266WebServer server(80);
+WebSocketsServer webSocket(81);
+
+// ---------- HTML ----------
+const char INDEX_HTML[] PROGMEM = R"rawliteral(
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="UTF-8">
+  <title>River Level Radar</title>
+  <style>
+    body {
+      background: #050711;
+      color: #eee;
+      font-family: Arial, sans-serif;
+      text-align: center;
+      margin: 0;
+      padding: 20px;
+    }
+    h1 { color: #00ff00; margin-bottom: 5px; }
+    #status { margin-bottom: 15px; color: #7fdf7f; }
+    #radarCanvas {
+      border-radius: 50%;
+      background: radial-gradient(circle at center, #123 0%, #020308 60%, #000 100%);
+      box-shadow: 0 0 25px rgba(0,255,0,0.25);
+    }
+    #info {
+      margin-top: 10px;
+      display: flex;
+      justify-content: center;
+      gap: 20px;
+      color: #7fdf7f;
+      font-size: 14px;
+      flex-wrap: wrap;
+    }
+  </style>
+</head>
+<body>
+  <h1>River Level Radar 📡🌊</h1>
+  <div id="status">Connecting WebSocket...</div>
+
+  <canvas id="radarCanvas" width="500" height="500"></canvas>
+  <div id="info">
+    <div>Angle: <span id="angle">-</span>°</div>
+    <div>Distance: <span id="distance">-</span> cm</div>
+    <div>Strength: <span id="strength">-</span></div>
+    <div>Status: <span id="label">-</span></div>
+  </div>
+
+  <script>
+    // ========== CONSTANTS ==========
+    const canvas = document.getElementById('radarCanvas');
+    const ctx = canvas.getContext('2d');
+    const cx = canvas.width / 2;
+    const cy = canvas.height / 2;
+    const maxRadius = 230;
+    const maxRange = 400;
+    const angleSpanDeg = 180;
+
+    // main sweep angle
+    let sweepAngle = 0;          // 0..180
+    // stored hit dots
+    let points = [];
+    const maxPoints = 200;
+    // EXTRA: lines that appear when detection happens
+    let hitLines = [];           // {angle, life}
+    const maxHitLines = 60;      // how many lines max
+
+    const statusSpan   = document.getElementById('status');
+    const angleSpanEl  = document.getElementById('angle');
+    const distSpan     = document.getElementById('distance');
+    const strengthSpan = document.getElementById('strength');
+    const labelSpan    = document.getElementById('label');
+
+    // ---------- DRAW BACKGROUND ----------
+    function drawBackground() {
+      ctx.save();
+      ctx.translate(cx, cy);
+
+      // big outer circle
+      ctx.beginPath();
+      ctx.arc(0, 0, maxRadius, 0, 2*Math.PI);
+      ctx.strokeStyle = 'rgba(0,255,0,0.4)';
+      ctx.lineWidth = 2;
+      ctx.stroke();
+
+      // range rings
+      for (let i = 1; i <= 4; i++) {
+        const r = maxRadius * (i / 4);
+        ctx.beginPath();
+        ctx.arc(0, 0, r, 0, 2*Math.PI);
+        ctx.strokeStyle = 'rgba(0,255,0,0.15)';
+        ctx.lineWidth = 1;
+        ctx.stroke();
+      }
+
+      // angle lines + labels
+      for (let a = 0; a <= angleSpanDeg; a += 30) {
+        const rad = (a - 90) * Math.PI / 180;
+        ctx.beginPath();
+        ctx.moveTo(0,0);
+        ctx.lineTo(maxRadius * Math.cos(rad), maxRadius * Math.sin(rad));
+        ctx.strokeStyle = 'rgba(0,255,0,0.15)';
+        ctx.stroke();
+
+        const labelR = maxRadius + 15;
+        const x = labelR * Math.cos(rad);
+        const y = labelR * Math.sin(rad);
+        ctx.fillStyle = '#00ff00';
+        ctx.font = '10px Arial';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(a + '°', x, y);
+      }
+
+      ctx.restore();
+    }
+
+    // ---------- MAIN SWEEP LINE ----------
+    function drawSweep() {
+      ctx.save();
+      ctx.translate(cx, cy);
+
+      const rad = (sweepAngle - 90) * Math.PI / 180;
+      ctx.beginPath();
+      ctx.moveTo(0,0);
+      ctx.lineTo(maxRadius * Math.cos(rad), maxRadius * Math.sin(rad));
+      ctx.strokeStyle = 'rgba(0,255,0,0.9)';
+      ctx.lineWidth = 3;
+      ctx.shadowColor = 'rgba(0,255,0,1)';
+      ctx.shadowBlur = 15;
+      ctx.stroke();
+
+      ctx.restore();
+    }
+
+    // ---------- EXTRA DETECTION LINES ----------
+    function drawHitLines() {
+      ctx.save();
+      ctx.translate(cx, cy);
+
+      hitLines.forEach(h => {
+        const alpha = h.life;   // fade out
+        const rad = (h.angle - 90) * Math.PI / 180;
+        ctx.beginPath();
+        ctx.moveTo(0,0);
+        ctx.lineTo(maxRadius * Math.cos(rad), maxRadius * Math.sin(rad));
+        ctx.strokeStyle = 'rgba(180,255,100,' + alpha + ')';
+        ctx.lineWidth = 2;
+        ctx.shadowColor = 'rgba(180,255,100,' + alpha + ')';
+        ctx.shadowBlur = 10;
+        ctx.stroke();
+      });
+
+      ctx.restore();
+    }
+
+    // ---------- POINTS / DOTS ----------
+    function drawPoints() {
+      ctx.save();
+      ctx.translate(cx, cy);
+
+      points.forEach(p => {
+        const distNorm = Math.min(p.distance, maxRange) / maxRange;
+        const r = distNorm * maxRadius;
+        const rad = (p.angle - 90) * Math.PI / 180;
+        const x = r * Math.cos(rad);
+        const y = r * Math.sin(rad);
+
+        let color;
+        // status-based colors
+        if (p.label === 'danger') {
+          color = 'rgba(255,0,0,0.95)';          // red
+        } else if (p.label === 'warning') {
+          color = 'rgba(255,165,0,0.95)';        // orange
+        } else { // normal
+          color = 'rgba(0,255,0,0.95)';          // green
+        }
+
+        ctx.beginPath();
+        ctx.arc(x, y, 5, 0, 2*Math.PI);
+        ctx.fillStyle = color;
+        ctx.shadowColor = color;
+        ctx.shadowBlur = 8;
+        ctx.fill();
+      });
+
+      ctx.restore();
+    }
+
+    // ---------- MAIN DRAW ----------
+    function drawRadar() {
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      drawBackground();
+      drawSweep();
+      drawHitLines();  // extra scan lines
+      drawPoints();
+    }
+
+    // ---------- ANIMATION LOOP ----------
+    function animate() {
+      // spin sweep line 0..180
+      sweepAngle += 1;
+      if (sweepAngle > 180) sweepAngle = 0;
+
+      // fade out hit lines
+      hitLines = hitLines
+        .map(h => ({angle: h.angle, life: h.life - 0.02}))
+        .filter(h => h.life > 0);
+
+      drawRadar();
+      requestAnimationFrame(animate);
+    }
+
+    // ---------- ADD POINT FROM SENSOR ----------
+    function addPoint(angle, distance, strength, label) {
+      points.push({angle, distance, strength, label});
+      if (points.length > maxPoints) points.shift();
+
+      // add a glowing line for this detection
+      if (distance > 0 && distance < maxRange && strength > 0) {
+        hitLines.push({angle: angle, life: 1.0});
+        if (hitLines.length > maxHitLines) hitLines.shift();
+      }
+    }
+
+    // ---------- WEBSOCKET ----------
+    let wsProtocol = (location.protocol === 'https:') ? 'wss://' : 'ws://';
+    let ws = new WebSocket(wsProtocol + window.location.hostname + ':81/');
+
+    ws.onopen = function() {
+      statusSpan.textContent = 'WebSocket connected ✅';
+    };
+    ws.onclose = function() {
+      statusSpan.textContent = 'WebSocket disconnected ❌';
+    };
+    ws.onerror = function() {
+      statusSpan.textContent = 'WebSocket error ❌';
+    };
+    ws.onmessage = function(event) {
+      try {
+        const data = JSON.parse(event.data);
+        const a = parseInt(data.angle);
+        const d = parseInt(data.distance);
+        const s = parseInt(data.strength);
+        const l = data.label;   // "normal" / "warning" / "danger"
+
+        angleSpanEl.textContent  = a;
+        distSpan.textContent     = d;
+        strengthSpan.textContent = s;
+        labelSpan.textContent    = l.toUpperCase();
+
+        addPoint(a, d, s, l);
+      } catch (e) {
+        console.log('Bad JSON', event.data, e);
+      }
+    };
+
+    // ---------- START ----------
+    drawRadar();
+    animate();  // always running
+  </script>
+</body>
+</html>
+)rawliteral";
+
+// ---------- WEBSOCKET EVENT ----------
+void webSocketEvent(uint8_t num, WStype_t type, uint8_t * payload, size_t length) {
+  if (type == WStype_CONNECTED) {
+    Serial.printf("WebSocket client #%u connected\n", num);
+  } else if (type == WStype_DISCONNECTED) {
+    Serial.printf("WebSocket client #%u disconnected\n", num);
+  }
+}
+
+// ---------- TF-LUNA READ ----------
+bool readTFLuna(uint16_t &distance, uint16_t &strength, float &temperatureC) {
+  const int FRAME_LEN = 9;
+  static uint8_t buf[FRAME_LEN];
+
+  while (tfSerial.available() >= FRAME_LEN) {
+    uint8_t b = tfSerial.read();
+    if (b == 0x59 && tfSerial.peek() == 0x59) {
+      tfSerial.read();      // second 0x59
+      buf[0] = 0x59;
+      buf[1] = 0x59;
+
+      for (int i = 2; i < FRAME_LEN; i++) {
+        unsigned long t0 = millis();
+        while (!tfSerial.available() && (millis() - t0 < 20)) {}
+        if (!tfSerial.available()) return false;
+        buf[i] = tfSerial.read();
+      }
+
+      uint16_t sum = 0;
+      for (int i = 0; i < 8; i++) sum += buf[i];
+      sum &= 0xFF;
+      if (sum != buf[8]) return false;
+
+      distance  = buf[2] + (buf[3] << 8);
+      strength  = buf[4] + (buf[5] << 8);
+      int16_t tempRaw = buf[6] + (buf[7] << 8);
+      temperatureC = tempRaw / 8.0 - 256.0;
+      return true;
+    }
+  }
+  return false;
+}
+
+// ---------- THRESHOLDS FOR RIVER LEVEL ----------
+// Adjust these for your installation (in cm from sensor to water)
+const uint16_t NORMAL_MIN_DIST  = 250; // >250 cm -> NORMAL (water low)
+const uint16_t WARNING_MIN_DIST = 150; // 150–250 cm -> WARNING
+// <150 cm -> DANGER (water very high)
+
+// ---------- CLASSIFIER ----------
+String classifyTarget(uint16_t distance, uint16_t strength) {
+  // ignore obviously invalid readings
+  if (distance == 0 || distance > 12000) return "normal";
+
+  if (distance > NORMAL_MIN_DIST) {
+    return "normal";
+  } else if (distance > WARNING_MIN_DIST) {
+    return "warning";
+  } else {
+    return "danger";
+  }
+}
+
+// ---------- SETUP ----------
+void setup() {
+  Serial.begin(115200);
+  delay(500);
+
+  Serial.printf("Connecting to %s ...\n", ssid);
+  WiFi.begin(ssid, password);
+  while (WiFi.status() != WL_CONNECTED) {
+    delay(500);
+    Serial.print(".");
+  }
+  Serial.println("\nWiFi connected!");
+  Serial.print("IP address: ");
+  Serial.println(WiFi.localIP());
+
+  tfSerial.begin(115200);
+  Serial.println("TF-Luna UART started on D7 (RX)");
+
+  radarServo.attach(SERVO_PIN);
+  radarServo.write(angle);
+
+  server.on("/", []() {
+    server.send_P(200, "text/html", INDEX_HTML);
+  });
+  server.begin();
+  Serial.println("HTTP server started (80)");
+
+  webSocket.begin();
+  webSocket.onEvent(webSocketEvent);
+  Serial.println("WebSocket server started (81)");
+}
+
+// ---------- LOOP ----------
+unsigned long lastScanTime = 0;
+const unsigned long scanInterval = 70;
+
+void loop() {
+  server.handleClient();
+  webSocket.loop();
+
+  unsigned long now = millis();
+  if (now - lastScanTime >= scanInterval) {
+    lastScanTime = now;
+
+    radarServo.write(angle);
+
+    uint16_t distance = 0;
+    uint16_t strength = 0;
+    float tempC = 0;
+    bool ok = readTFLuna(distance, strength, tempC);
+
+    if (ok) {
+      String label = classifyTarget(distance, strength); // normal/warning/danger
+
+      String msg = "{";
+      msg += "\"angle\":"    + String(angle);
+      msg += ",\"distance\":"+ String(distance);
+      msg += ",\"strength\":"+ String(strength);
+      msg += ",\"label\":\"" + label + "\"";
+      msg += "}";
+
+      webSocket.broadcastTXT(msg);
+
+      // debug if you want
+      // Serial.printf("a=%3d d=%4u s=%4u status=%s\n",
+      //               angle, distance, strength, label.c_str());
+    }
+
+    // sweep 0 <-> 180
+    if (sweepForward) {
+      angle += stepAngle;
+      if (angle >= 180) { angle = 180; sweepForward = false; }
+    } else {
+      angle -= stepAngle;
+      if (angle <= 0)   { angle = 0;   sweepForward = true;  }
+    }
+  }
+}
